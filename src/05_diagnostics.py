@@ -268,6 +268,12 @@ def domain_shift(frame, species, model):
 
     The split here is random on purpose. The question is whether the signature
     exists at all, so the calls of one recording must appear on both sides.
+
+    The classifier is the linear probe of the main analysis, trained to name
+    the recording instead of the bird. It is scored by balanced accuracy over
+    the pooled test predictions of all folds, as in the main analysis, because
+    recordings hold different numbers of calls. Chance is 1 / number of
+    recordings.
     """
     results = []
 
@@ -287,16 +293,15 @@ def domain_shift(frame, species, model):
         n_folds = min(N_FOLDS, int(counts.loc[usable].min()))
         splitter = StratifiedKFold(n_folds, shuffle=True, random_state=SEED)
 
-        accuracies = []
+        truth, predicted = [], []
         for train, test in splitter.split(features, codes):
             scaler = StandardScaler().fit(features[train])
             model_fit = LogisticRegression(max_iter=1000, random_state=SEED)
             model_fit.fit(scaler.transform(features[train]), codes[train])
-            accuracies.append(
-                accuracy_score(codes[test], model_fit.predict(scaler.transform(features[test])))
-            )
+            truth += list(codes[test])
+            predicted += list(model_fit.predict(scaler.transform(features[test])))
 
-        accuracy = float(np.mean(accuracies))
+        accuracy = float(balanced_accuracy_score(truth, predicted))
         chance = 1.0 / n_recordings
 
         results.append(
@@ -307,7 +312,7 @@ def domain_shift(frame, species, model):
                 "n_recordings": n_recordings,
                 "n_calls": len(subset),
                 "chance": chance,
-                "accuracy": accuracy,
+                "balanced_accuracy": accuracy,
                 "lift_over_chance": accuracy / chance,
             }
         )
