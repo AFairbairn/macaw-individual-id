@@ -17,8 +17,6 @@ INPUT
 
 OUTPUT
     results/diagnostics/domain_shift.csv        One row for each bird and model.
-    results/diagnostics/within_call_type.csv    One row for each subset and
-                                                call type.
     results/diagnostics/kinship.csv             One row for each model.
     results/diagnostics/split_structure.csv     One row for each species and
                                                 subset.
@@ -28,7 +26,7 @@ OUTPUT
 NOTE
     This script writes CSV files. Figures are made separately from them.
 
-THE FIVE DIAGNOSTICS
+THE FOUR DIAGNOSTICS
 
     1. Domain shift
        Question: do recordings carry an acoustic signature that a model could
@@ -48,19 +46,7 @@ THE FIVE DIAGNOSTICS
        The signature is real. It is why the by-recording split is the only
        honest one, and it explains the size of the leakage delta.
 
-    2. Within call type
-       Question: which call type separates individuals best?
-
-       Method: score individual identification separately for each ag call
-       type, using the session-aware split. The test runs once for each subset
-       in config.yaml. In the lab subset every bird was recorded in the same
-       room, so the room cannot separate the birds.
-
-       Caution: the number of birds differs between call types, so the chance
-       level differs too. Compare each call type against its own chance level,
-       never against another call type.
-
-    3. Kinship
+    2. Kinship
        Question: are related birds harder to tell apart? If kin sound alike,
        part of what looks like weak individual identification would really be
        family resemblance.
@@ -76,7 +62,7 @@ THE FIVE DIAGNOSTICS
        of families the test has the power to rule out a large kinship effect
        only. A small effect stays within its resolution.
 
-    4. Split structure
+    3. Split structure
        Question: what determines how much a leaky split inflates a result?
 
        Answer: the number of calls cut from each recording. If a recording
@@ -141,7 +127,7 @@ THE FIVE DIAGNOSTICS
        equipment, room and season. No design matches all of those at once, so
        the species difference is descriptive and not causal.
 
-    5. Learning curve
+    4. Learning curve
        Question: would more calls per bird raise identification accuracy?
 
        Method: score the linear probe on the recording-grouped folds with the
@@ -158,7 +144,7 @@ import numpy as np
 import pandas as pd
 import yaml
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, balanced_accuracy_score
+from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import GroupKFold, StratifiedKFold
 from sklearn.preprocessing import LabelEncoder, StandardScaler, normalize
 
@@ -181,7 +167,7 @@ MIN_CALLS_FOR_RECORDING = 3
 # The number of label shuffles in the kinship permutation test.
 N_PERMUTATIONS = 2000
 
-# Diagnostic 5. The numbers of training calls per bird that the learning curve
+# Diagnostic 4. The numbers of training calls per bird that the learning curve
 # scores, and the number of random draws at each size.
 LEARNING_CURVE_SIZES = [5, 10, 15, 20, 30, 40]
 LEARNING_CURVE_DRAWS = 10
@@ -321,36 +307,8 @@ def domain_shift(frame, species, model):
 
 
 # =============================================================================
-# Diagnostic 2: within call type
+# Diagnostic 4: learning curve
 # =============================================================================
-
-def session_aware_centroid(features, labels, groups):
-    """Return the session-aware nearest-centroid accuracy.
-
-    The function returns nan when the data cannot support a grouped split.
-    """
-    encoder = LabelEncoder()
-    codes = encoder.fit_transform(labels)
-
-    n_folds = min(N_FOLDS, pd.Series(groups).nunique())
-    if n_folds < 2:
-        return float("nan")
-
-    accuracies = []
-    for train, test in GroupKFold(n_folds).split(features, codes, groups):
-        if len(np.unique(codes[train])) < len(encoder.classes_):
-            continue
-        train_vectors = normalize(features[train])
-        templates = normalize(
-            np.stack(
-                [train_vectors[codes[train] == c].mean(axis=0) for c in range(len(encoder.classes_))]
-            )
-        )
-        predicted = (normalize(features[test]) @ templates.T).argmax(axis=1)
-        accuracies.append(accuracy_score(codes[test], predicted))
-
-    return float(np.mean(accuracies)) if accuracies else float("nan")
-
 
 def learning_curve(frame, species, model, subset_name):
     """Score the linear probe with fewer and fewer training calls per bird.
@@ -439,54 +397,8 @@ def subsets_of(frame, species):
     return subsets
 
 
-def within_call_type(frame, species, model, subset_name):
-    """Score individual identification separately for each call type.
-
-    A bird enters a call type only when it has that call type in two or more
-    recordings. Without that rule the split cannot be session aware.
-
-    Caution: the number of birds differs between call types, so the chance level
-    differs too. Read each row against its own chance column.
-    """
-    results = []
-
-    def score(name, subset):
-        subset = subset.groupby("bird").filter(lambda g: g["recording"].nunique() >= 2)
-        n_birds = subset["bird"].nunique()
-        if n_birds < 3 or len(subset) < 20:
-            return None
-        accuracy = session_aware_centroid(
-            np.stack(subset["embedding"].to_list()),
-            subset["bird"].to_numpy(),
-            subset["recording"].to_numpy(),
-        )
-        chance = 1.0 / n_birds
-        return {
-            "species": species,
-            "subset": subset_name,
-            "model": model,
-            "call_type": name,
-            "n_birds": n_birds,
-            "n_clips": len(subset),
-            "chance": chance,
-            "accuracy": accuracy,
-            "lift_over_chance": accuracy / chance if accuracy == accuracy else float("nan"),
-        }
-
-    pooled = score("__pooled__", frame)
-    if pooled:
-        results.append(pooled)
-
-    for call_type, subset in frame.groupby("call_type"):
-        row = score(call_type, subset)
-        if row:
-            results.append(row)
-
-    return results
-
-
 # =============================================================================
-# Diagnostic 3: kinship
+# Diagnostic 2: kinship
 # =============================================================================
 
 def kinship(frame, species, model):
@@ -550,7 +462,7 @@ def kinship(frame, species, model):
 
 
 # =============================================================================
-# Diagnostic 4: split structure
+# Diagnostic 3: split structure
 # =============================================================================
 
 def split_structure(species):
@@ -614,7 +526,7 @@ def split_structure(species):
 # =============================================================================
 
 def main():
-    shift_rows, call_type_rows, kinship_rows, curve_rows = [], [], [], []
+    shift_rows, kinship_rows, curve_rows = [], [], [], []
 
     for species in CONFIG["species"]:
         for model in MODELS:
@@ -632,11 +544,6 @@ def main():
 
             shift_rows += domain_shift(frame, species, model)
 
-            # The within-call-type diagnostic needs more than one call type.
-            if frame["call_type"].nunique() > 1:
-                for subset_name, subset in subsets_of(frame, species):
-                    call_type_rows += within_call_type(subset, species, model, subset_name)
-
             for subset_name, subset in subsets_of(frame, species):
                 curve_rows += learning_curve(subset, species, model, subset_name)
 
@@ -648,11 +555,10 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pd.DataFrame(shift_rows).to_csv(out_dir / "domain_shift.csv", index=False)
-    pd.DataFrame(call_type_rows).to_csv(out_dir / "within_call_type.csv", index=False)
     pd.DataFrame(kinship_rows).to_csv(out_dir / "kinship.csv", index=False)
     pd.DataFrame(curve_rows).to_csv(out_dir / "learning_curve.csv", index=False)
 
-    # Diagnostic 4. Metadata only, so it always runs.
+    # Diagnostic 3. Metadata only, so it always runs.
     structure_rows = []
     for species in CONFIG["species"]:
         structure_rows += split_structure(species)
@@ -661,7 +567,6 @@ def main():
     print()
     print(f"Wrote {out_dir}")
     print(f"  domain_shift.csv     {len(shift_rows)} rows")
-    print(f"  within_call_type.csv {len(call_type_rows)} rows")
     print(f"  kinship.csv          {len(kinship_rows)} rows")
     print(f"  learning_curve.csv   {len(curve_rows)} rows")
     print(f"  split_structure.csv      {len(structure_rows)} rows")
