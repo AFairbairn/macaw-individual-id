@@ -38,8 +38,8 @@ RUNTIME
 Right, in `run_all.sh`, where the figure comes from the clock:
 
 ```
-STAGE 1 of 5   Embedding extraction   [GPU, resumable]
-         STAGE 1 of 5   Embedding extraction   [GPU, resumable] took 05:12:44
+STAGE 1 of 6   Embeddings   [GPU]
+         STAGE 1 of 6   Embeddings   [GPU] took 05:12:44
 ```
 
 Do not write a hedge word in front of a number (`about 5`, `roughly 200`, `~3`), and do not
@@ -119,6 +119,5 @@ The repository holds the final code set only.
 
 ## Rule 8. Write for the reviewer as well as the user.
 
-Where a result depends on an assumption, state the assumption next to the result, not in a
-separate document. `03_classify.py` records the number of multi-bird recordings in every
-result row for this reason. The assumption then travels with the number.
+Where a result depends on an assumption, state the assumption next to the code that makes
+it, not in a separate document.

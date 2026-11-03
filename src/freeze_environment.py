@@ -1,79 +1,43 @@
 #!/usr/bin/env python
 """
-08_freeze_environment.py
+freeze_environment.py
 
 PURPOSE
-    Record the exact software and the exact model weights that produced the
-    published results. Verify a later environment against that record.
+    Record the installed packages and the model weight files of one
+    environment, and check a later environment against that record. A model
+    weight file can change upstream while its version stays the same, and the
+    md5 of each file shows that change.
 
-WHY THIS SCRIPT EXISTS
-    A pinned version number is not enough. Two risks remain.
-
-    1. A package version can be a range, so a rerun installs a different build.
-    2. A model weight file can change upstream while its version number stays
-       the same. bacpipe downloads weights from external hosts. Those hosts can
-       replace a file without notice.
-
-    This script cannot stop an upstream change. It makes an upstream change
-    visible. That is the difference between a result you can defend and a result
-    you hope is still correct.
+    The authors run 'freeze' once, on the machine that produced the published
+    results, after stage 1 has produced every embedding. run_all.sh runs
+    'verify' before every run.
 
 USAGE
-    Record the environment of one profile. Run each with that profile's own
-    interpreter, because this script reads the packages of the interpreter that
-    runs it:
+    Run each profile with its own interpreter:
+        .venv-extraction/bin/python src/freeze_environment.py freeze --profile extraction
+        .venv-analysis/bin/python   src/freeze_environment.py freeze --profile analysis
 
-        .venv-extraction/bin/python src/08_freeze_environment.py freeze --profile extraction
-        .venv-analysis/bin/python   src/08_freeze_environment.py freeze --profile analysis
-
-    Check an environment against its record:
-        python src/08_freeze_environment.py verify --profile analysis
+        python src/freeze_environment.py verify --profile analysis
 
 INPUT
-    The installed Python packages of the interpreter that runs this script.
-    The downloaded model weight files of bacpipe, under the extraction profile.
-    environment.lock/<profile>/   Verify mode reads the recorded values here.
+    The packages of the interpreter that runs this script.
+    The model weight files, for the extraction profile.
+    environment.lock/<profile>/, in verify mode.
 
 OUTPUT
-    environment.lock/<profile>/packages.txt       Every package and its version.
-    environment.lock/<profile>/platform.json      Python, OS, CUDA, env_hash.
-    environment.lock/extraction/model_weights.csv An md5 for every weight file.
+    environment.lock/<profile>/packages.txt        Every package and its version.
+    environment.lock/<profile>/platform.json       Python, OS, CUDA, env_hash.
+    environment.lock/extraction/model_weights.csv  The md5 of every weight file.
 
-WHY THERE ARE TWO PROFILES
-    Stage 1 imports bacpipe, which pins the whole numerical and audio stack.
-    Every other stage imports none of it. Holding both in one environment made
-    every result table hostage to whatever bacpipe resolved, and on 2026-08-01
-    that wrote one results tree from two different stacks.
-
-WHY THE WEIGHTS ARE RECORDED UNDER THE EXTRACTION PROFILE ONLY
-    Only stage 1 reads a model checkpoint. Recording the weights under the
-    analysis profile as well would put a checksum in a record whose environment
-    never opens the file.
-
-    Record them only after every model has produced embeddings. On 2026-07-31 a
-    checksum was recorded for a BEATs checkpoint that could not load, so the
-    record agreed with a file that did not work.
-
-WHEN TO RUN 'freeze'
-    Run it once, on the machine that produced the published results. Commit the
-    environment.lock directory. Do not regenerate it after that point.
-
-WHEN TO RUN 'verify'
-    Run it before every rerun. run_all.sh runs it automatically.
-
-NOTE
-    Run 'freeze' on the machine that holds the working environment. This script
-    reads the installed packages and the downloaded weights. It cannot record an
-    environment that is not present.
+    Only stage 1 reads model weights, so only the extraction profile records them.
 """
+
 import argparse
 import csv
 import hashlib
 import json
 import os
 import platform
-import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -84,8 +48,6 @@ LOCK_ROOT = ROOT / "environment.lock"
 
 PROFILES = ["extraction", "analysis"]
 
-# Only stage 1 opens a model checkpoint, and stage 1 runs in the extraction
-# profile. See WHY THE WEIGHTS ARE RECORDED UNDER THE EXTRACTION PROFILE ONLY.
 WEIGHTS_PROFILE = "extraction"
 
 
@@ -93,15 +55,21 @@ def lock_dir(profile):
     """Return the directory that holds the record of one profile."""
     return LOCK_ROOT / profile
 
-CHUNK_BYTES = 1 << 20  # Read 1 MiB at a time, so large files do not fill memory.
 
-# File types that hold model weights. bacpipe stores weights under several
-# names, so the script matches on the suffix rather than on the file name.
-WEIGHT_SUFFIXES = {".pt", ".pth", ".ckpt", ".bin", ".safetensors", ".tflite",
-                   ".pb", ".h5", ".onnx", ".keras"}
-
-# The smallest file that is treated as a weight file. A smaller file is usually
-# a config file or a tokenizer, not a weight.
+# A weight file is found by its suffix and its size. A smaller file is a
+# config file or a tokenizer.
+WEIGHT_SUFFIXES = {
+    ".pt",
+    ".pth",
+    ".ckpt",
+    ".bin",
+    ".safetensors",
+    ".tflite",
+    ".pb",
+    ".h5",
+    ".onnx",
+    ".keras",
+}
 MIN_WEIGHT_BYTES = 100_000
 
 
@@ -109,60 +77,52 @@ def md5_of(path):
     """Return the md5 checksum of one file as a hexadecimal string."""
     digest = hashlib.md5()
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-# The package list and the hash of it come from common, so that the record this
-# script writes and the stamp every result row carries are the same thing
-# computed the same way.
 installed_packages = common.installed_packages
 env_hash = common.env_hash
 
 
 def weight_search_paths():
-    """Return the directories that can hold downloaded model weights.
+    """Return the cache directories of bacpipe and its libraries that exist.
 
-    The list covers the caches that bacpipe and its dependencies use. A missing
-    directory is skipped, not an error.
+    The directories come from the variables that the libraries read, so a cache
+    moved to another disk is found.
     """
     home = Path.home()
     cache = Path(os.environ.get("XDG_CACHE_HOME", home / ".cache"))
 
-    # A cluster commonly redirects these caches to scratch. Read the variables
-    # the libraries themselves read, so the record covers the weights that were
-    # actually used rather than an empty default directory.
     candidates = [
-        Path(os.environ.get("HUGGINGFACE_HUB_CACHE",
-                            os.environ.get("HF_HOME", cache / "huggingface"))),
+        Path(
+            os.environ.get(
+                "HUGGINGFACE_HUB_CACHE", os.environ.get("HF_HOME", cache / "huggingface")
+            )
+        ),
         Path(os.environ.get("TORCH_HOME", cache / "torch")),
         cache / "kagglehub",
         cache / "tfhub_modules",
         Path(os.environ.get("KERAS_HOME", home / ".keras")),
-        # The checkpoints this pipeline downloads itself. These are the two the
-        # project pins a checksum for, so they are the ones the record must
-        # cover.
         ROOT / "bacpipe" / "model_checkpoints",
     ]
 
-    # Add the directory of the installed bacpipe package, if it is present.
     try:
         import bacpipe  # noqa: F401
+
         candidates.append(Path(bacpipe.__file__).parent)
     except Exception as error:
-        print(f"  bacpipe did not import, so its directory is not searched. "
-              f"{type(error).__name__}: {error}")
+        print(
+            f"  bacpipe did not import, so its directory is not searched. "
+            f"{type(error).__name__}: {error}"
+        )
 
     return [p for p in candidates if p.exists()]
 
 
 def find_weight_files():
-    """Return every model weight file that is present, with its checksum.
-
-    The function reports the path relative to the home directory, so the record
-    is the same on a different machine.
-    """
+    """Return every weight file with its size and md5, with paths relative to home."""
     rows = []
     for base in weight_search_paths():
         for path in base.rglob("*"):
@@ -176,18 +136,12 @@ def find_weight_files():
                 relative = path.relative_to(Path.home()).as_posix()
             except ValueError:
                 relative = path.as_posix()
-            rows.append(
-                {"path": relative, "bytes": path.stat().st_size, "md5": md5_of(path)}
-            )
+            rows.append({"path": relative, "bytes": path.stat().st_size, "md5": md5_of(path)})
     return sorted(rows, key=lambda r: r["path"])
 
 
 def platform_record():
-    """Return the platform details that affect a numerical result.
-
-    env_hash is the md5 of the sorted package list. Every result row carries the
-    same value, so a table can be traced to the record that describes it.
-    """
+    """Return the Python, OS, torch, CUDA and numpy versions, and env_hash."""
     record = {
         "env_hash": env_hash(),
         "python": sys.version.split()[0],
@@ -196,6 +150,7 @@ def platform_record():
     }
     try:
         import torch
+
         record["torch"] = torch.__version__
         record["cuda_available"] = bool(torch.cuda.is_available())
         record["cuda_version"] = torch.version.cuda
@@ -205,6 +160,7 @@ def platform_record():
         record["torch"] = None
     try:
         import numpy
+
         record["numpy"] = numpy.__version__
     except Exception:
         record["numpy"] = None
@@ -244,22 +200,19 @@ def do_freeze(profile):
 
 
 def do_verify(profile, strict, missing_weights_ok=False):
-    """Compare the running environment against the record of one profile.
+    """Compare the running environment with the record of one profile.
 
-    The function returns 0 when everything matches, and 1 when it does not.
-    With missing_weights_ok, a weight file that is absent is listed but is not
-    a difference. Stage 1 downloads absent weights, so run_all.sh uses this
-    before stage 1 and checks again without it after stage 1. A weight file
-    that is present and differs is always a difference.
-    run_all.sh stops the run on a 1, unless --allow-env-drift was given.
+    Return 0 when they match and 1 when they do not. With missing_weights_ok,
+    an absent weight file is listed but is not a difference, because stage 1
+    downloads it.
     """
     directory = lock_dir(profile)
-    PACKAGES = directory / "packages.txt"
-    WEIGHTS = directory / "model_weights.csv"
+    packages_file = directory / "packages.txt"
+    weights_file = directory / "model_weights.csv"
 
-    if not PACKAGES.exists():
+    if not packages_file.exists():
         print(f"No record found at {directory}.")
-        print(f"Create one with: python src/08_freeze_environment.py freeze --profile {profile}")
+        print(f"Create one with: python src/freeze_environment.py freeze --profile {profile}")
         return 1 if strict else 0
 
     problems = []
@@ -273,11 +226,9 @@ def do_verify(profile, strict, missing_weights_ok=False):
                 out[name.strip()] = version.strip()
         return out
 
-    recorded = as_mapping(PACKAGES.read_text(encoding="utf-8").splitlines())
+    recorded = as_mapping(packages_file.read_text(encoding="utf-8").splitlines())
     current = as_mapping(installed_packages())
 
-    # Report the three kinds separately. A changed version matters more than a
-    # package that one environment holds and the other does not.
     version_changed = sorted(
         (name, recorded[name], current[name])
         for name in recorded.keys() & current.keys()
@@ -298,14 +249,15 @@ def do_verify(profile, strict, missing_weights_ok=False):
             print(f"  [added   ] {name}=={current[name]}")
         print()
 
-    if WEIGHTS.exists():
-        with open(WEIGHTS) as handle:
+    if weights_file.exists():
+        with open(weights_file) as handle:
             recorded_weights = {r["path"]: r["md5"] for r in csv.DictReader(handle)}
         current_weights = {r["path"]: r["md5"] for r in find_weight_files()}
 
         missing = sorted(set(recorded_weights) - set(current_weights))
         altered = sorted(
-            p for p in set(recorded_weights) & set(current_weights)
+            p
+            for p in set(recorded_weights) & set(current_weights)
             if recorded_weights[p] != current_weights[p]
         )
 
@@ -320,7 +272,6 @@ def do_verify(profile, strict, missing_weights_ok=False):
             print()
 
         if altered:
-            # This is the case the script exists to catch.
             problems.append(f"{len(altered)} weight file(s) changed")
             print("CHANGED WEIGHT FILES")
             print("  A model weight file differs from the published version.")

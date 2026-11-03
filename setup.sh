@@ -19,28 +19,10 @@
 #   .venv-extraction/       The environment stage 1 runs in.
 #   .venv-analysis/         The environment stages 0 and 2 to 6 run in.
 #   .venv-<profile>/.requirements.md5
-#                           The md5 of the requirements file that built the
-#                           environment. See WHY THERE IS A STAMP FILE.
+#                           The md5 of the file the environment was built from.
+#                           If it is unchanged, the profile is skipped.
 #
-# WHY THERE ARE TWO ENVIRONMENTS
-#   Stage 1 imports bacpipe, which pins the whole numerical and audio stack.
-#   Stages 0 and 2 to 6 import none of it. One environment made every result
-#   table hostage to whatever bacpipe resolved, and on 2026-08-01 that wrote one
-#   results tree from two different stacks.
-#
-# WHY THERE IS A STAMP FILE
-#   A rerun must cost nothing. The stamp holds the md5 of the requirements file
-#   that built the environment. If the stamp matches, the profile is skipped. If
-#   the requirements file changed, the packages are installed again.
-#
-#   The stamp is not a substitute for environment.lock. The lock records what
-#   was installed. The stamp records what was asked for.
-#
-# CAUTION
-#   This script needs network access, because pip downloads packages. If pip
-#   cannot reach the package index, the script stops and prints the pip error
-#   and the profile name. It does not continue into a stage. Once the
-#   environments exist, no stage needs the network.
+#   pip needs the network. Once the environments exist, no stage needs it.
 #
 # EXIT CODES
 #   0   Every requested profile is ready.
@@ -53,14 +35,7 @@ cd "$HERE"
 
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
-# -----------------------------------------------------------------------------
-# find_python
-#
-# Return the path of a Python 3.11 or newer interpreter. Set PYTHON to choose a
-# different one. Many Linux distributions ship no 'python', only 'python3', and
-# a cluster module can leave an older one first on the path, so the named
-# versions are tried before the bare names.
-# -----------------------------------------------------------------------------
+# Return the path of a Python 3.11 or newer interpreter. PYTHON chooses one.
 find_python() {
   local candidate
   for candidate in "${PYTHON:-}" python3.13 python3.12 python3.11 python3 python; do
@@ -74,31 +49,14 @@ find_python() {
   return 1
 }
 
-# -----------------------------------------------------------------------------
-# md5_of: return the md5 of one file.
-#
-# Linux ships md5sum and macOS ships md5. Python is present either way, because
-# this script cannot run without it, so Python does it and the result is the
-# same on both.
-# -----------------------------------------------------------------------------
+# Return the md5 of one file. Python gives the same result on Linux and macOS.
 md5_of() {
   "$PY_BIN" -c "import hashlib,sys;print(hashlib.md5(open(sys.argv[1],'rb').read()).hexdigest())" "$1"
 }
 
-# -----------------------------------------------------------------------------
-# build_profile
-#
-# Build one environment. The steps are:
-#   1. Choose the file to install. That is environment.lock/<profile>/packages.txt
-#      when it exists, because it pins every package, pip included, to the
-#      version that produced the published results. requirements-<profile>.txt
-#      names packages without versions, so it is used only when no record
-#      exists.
-#   2. If the stamp matches that file, do nothing.
-#   3. Create the environment if the directory is absent.
-#   4. Install the file.
-#   5. Write the stamp.
-# -----------------------------------------------------------------------------
+# Build one environment. It installs environment.lock/<profile>/packages.txt,
+# which pins every version of the published run, or requirements-<profile>.txt
+# when there is no record.
 build_profile() {
   local profile="$1"
   local venv=".venv-${profile}"
@@ -124,8 +82,7 @@ build_profile() {
     printf '  %-11s %s changed. Installing again.\n' "${profile}:" "$requirements"
   fi
 
-  # A stale stamp must not survive a failed install. Remove it first, so an
-  # interrupted install is repeated rather than reported as ready.
+  # Without the stamp, an interrupted install is repeated on the next run.
   rm -f "$stamp"
 
   printf '  %-11s installing %s\n' "${profile}:" "$requirements"
@@ -141,9 +98,6 @@ build_profile() {
   printf '  %-11s ready.\n' "${profile}:"
 }
 
-# -----------------------------------------------------------------------------
-# Run.
-# -----------------------------------------------------------------------------
 PY_BIN="$(find_python)" || die "Python 3.11 or newer is required, and none was found.
 Set PYTHON to the interpreter you want, for example:
   PYTHON=/usr/bin/python3.11 ./setup.sh

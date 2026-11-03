@@ -3,9 +3,10 @@
 01_extract_embeddings.py
 
 PURPOSE
-    Compute the embedding of every call, for all 15 pre-trained models, and
-    stop at the first model that does not produce a usable embedding for every
-    call.
+    Compute the embedding of every call with the 15 pre-trained models: 13
+    through bacpipe, and ECAPA-TDNN and WavLM through SpeechBrain and Hugging
+    Face Transformers. Stop at the first model that does not give a usable
+    embedding for every call.
 
 USAGE
     python src/01_extract_embeddings.py --species aa --device cuda
@@ -23,20 +24,11 @@ OUTPUT
     logs/extraction/<species>_<model>.log
         Everything the model and its libraries print.
 
-WHAT THE TERMINAL SHOWS
-    One line for each model: the model name, then OK with the number of calls
-    and the time taken, or FAILED with the reason and the log file to read.
-
 WHEN A MODEL FAILS
-    A model fails when bacpipe skips a call, when bacpipe raises an error, when
-    a call has no file, or when a file does not load or holds a value that is
-    not finite. The script then stops. Every model before it is kept. To
-    recompute the failed model, run the script again with --models <name>.
-
-THE MODELS
-    13 models come from bacpipe. 2 speech models come from their own libraries.
-    The speech models are included because human speaker recognition is the
-    closest analogue to individual identification in animals.
+    A model fails when bacpipe skips a call or raises an error, when a call has
+    no file, or when a file does not load or holds a value that is not finite.
+    The script then stops and keeps every model before it. To compute the
+    failed model again, run the script with --models <name>.
 
 THE DEVICE
     The torch models run on the device given by --device. The TensorFlow
@@ -44,15 +36,18 @@ THE DEVICE
     a cuDNN that this TensorFlow cannot use. avesecho_passt runs on CPU, because
     on CUDA it fails on every call (cpu_only_models in config.yaml).
 """
+
 import argparse
 import contextlib
 import hashlib
 import logging
 import os
+import re
 import shutil
 import sys
 import tarfile
 import time
+import traceback
 import zipfile
 from pathlib import Path
 
@@ -69,15 +64,24 @@ CONFIG = common.CONFIG
 
 # The 13 models that bacpipe provides.
 BACPIPE_MODELS = [
-    "birdnet", "perch_bird", "perch_v2", "surfperch", "convnext_birdset",
-    "audioprotopnet", "avesecho_passt", "birdmae", "birdaves_especies",
-    "aves_especies", "beats", "biolingual", "audiomae",
+    "birdnet",
+    "perch_bird",
+    "perch_v2",
+    "surfperch",
+    "convnext_birdset",
+    "audioprotopnet",
+    "avesecho_passt",
+    "birdmae",
+    "birdaves_especies",
+    "aves_especies",
+    "beats",
+    "biolingual",
+    "audiomae",
 ]
 
 # The 2 speech models. These come from speechbrain and transformers.
 SPEECH_MODELS = ["ecapa_tdnn", "wavlm_base_plus_sv"]
 
-# Models that must run on CPU. See the caution in the module docstring.
 CPU_ONLY_MODELS = set(CONFIG["cpu_only_models"])
 
 # The working sample rate of the speech models.
@@ -87,19 +91,8 @@ SPEECH_SAMPLE_RATE = 16000
 def audio_dir_for(species):
     """Return the audio directory of one species.
 
-    The directory is the species directory of the published dataset. Each
-    bacpipe model fits every clip to its own input window, by repeating the
-    clip ('wrap' in the bacpipe settings). The speech models pad a short clip
-    with silence when it is loaded. See load_audio_16k.
-
-    THE DIRECTORY NAME IS THE OUTPUT PATH
-        bacpipe writes to <main_results_dir>/<audio_dir.stem>/embeddings/. It
-        takes the name from the directory it is given and offers no way to set
-        the output path directly.
-
-        So this function returns the species directory, whose name is the
-        species code, and bacpipe writes to bacpipe_results/<species>/. That
-        is the path this script checks and stage 3 reads.
+    bacpipe names its output directory after the audio directory, so the
+    embeddings go to bacpipe_results/<species>/.
     """
     root = common.resolve_data() / species
     if root.is_dir() and any(root.rglob("*.wav")):
@@ -108,17 +101,9 @@ def audio_dir_for(species):
 
 
 # The settings this pipeline writes into the settings.yaml of the installed
-# bacpipe package. bacpipe reads that file once, at import, so main writes it
-# before the first import.
-#
-# run_pretrained_classifier
-#     bacpipe ships with the species classifier on. On a call shorter than one
-#     model window, the classifier step fails and bacpipe skips the call. This
-#     pipeline uses the embeddings only, so the classifier is off. The
-#     embedding does not depend on the classifier.
-#
-# save_raven_tables
-#     Raven tables are built from the classifier output, so they are off too.
+# bacpipe package, before bacpipe is first imported. The species classifier
+# fails on a call shorter than one model window, and bacpipe then skips the
+# call. The pipeline uses only the embeddings, so the classifier is off.
 BACPIPE_SETTINGS = {
     "run_pretrained_classifier": "False",
     "save_raven_tables": "False",
@@ -126,12 +111,7 @@ BACPIPE_SETTINGS = {
 
 
 def bacpipe_settings_path():
-    """Return the settings.yaml of the installed bacpipe package.
-
-    The path is found without importing bacpipe. bacpipe reads settings.yaml
-    once, when it is first imported, and its models read their settings from
-    that first read. So the file must be written before the first import.
-    """
+    """Return the settings.yaml of the installed bacpipe package, without importing it."""
     import importlib.util
 
     spec = importlib.util.find_spec("bacpipe")
@@ -141,13 +121,9 @@ def bacpipe_settings_path():
 
 
 def hide_gpu_from_tensorflow():
-    """Run the TensorFlow models on CPU, and the torch models on the device.
+    """Hide the GPU from TensorFlow, so the TensorFlow models run on CPU.
 
-    torch installs cuDNN 9.1 into this environment and TensorFlow needs cuDNN
-    9.3 to use a GPU. Only one cuDNN loads, so a TensorFlow model on the GPU
-    fails on every clip. bacpipe moves the TensorFlow models to CPU on some
-    code paths only. This hides the GPU from TensorFlow on every path. It
-    changes nothing for torch.
+    torch installs a cuDNN that TensorFlow cannot use, and only one cuDNN loads.
     """
     try:
         import tensorflow as tf
@@ -157,14 +133,7 @@ def hide_gpu_from_tensorflow():
 
 
 def set_bacpipe_device(device):
-    """Write the settings this pipeline requires into the bacpipe package.
-
-    main calls this once before bacpipe is first imported, and the model loop
-    calls it again before every model, so a reinstall of bacpipe between
-    models cannot leave the run on CPU or turn the classifier back on.
-    """
-    import re
-
+    """Write the device and BACPIPE_SETTINGS into the settings.yaml of bacpipe."""
     path = bacpipe_settings_path()
     if path is None or not path.is_file():
         return
@@ -178,18 +147,11 @@ def set_bacpipe_device(device):
 
 
 def clear_model_output(audio_dir, model):
-    """Delete the existing output of one model, before it is recomputed.
+    """Delete the earlier output of one model.
 
-    bacpipe tries to continue a partly filled output directory. That path
-    carries an off-by-one that desynchronises its file list from its per-file
-    bin counts, and it fails with a length mismatch. So a model that is asked
-    for by name starts from an empty directory.
-
-    Only the named model is touched. Every other model is left alone, which is
-    the point of asking for one by name.
+    bacpipe fails when it continues a partly filled output directory, so a
+    model starts from an empty directory.
     """
-    import shutil
-
     parent = ROOT / "bacpipe_results" / audio_dir.name / "embeddings"
     if not parent.is_dir():
         return
@@ -204,11 +166,7 @@ def clear_model_output(audio_dir, model):
 
 
 class SkippedCalls(logging.Handler):
-    """Count the calls that bacpipe skips, and keep the first error message.
-
-    bacpipe logs a warning and continues when a call fails. This handler turns
-    that warning into a number that the model check can test.
-    """
+    """Count the calls that bacpipe skips, and keep the first error message."""
 
     def __init__(self):
         super().__init__(level=logging.WARNING)
@@ -226,11 +184,7 @@ class SkippedCalls(logging.Handler):
 
 @contextlib.contextmanager
 def output_to(log_path):
-    """Send everything printed inside the block to log_path.
-
-    The file descriptors are redirected, not only sys.stdout, so the output of
-    TensorFlow, ONNX Runtime and other compiled libraries goes to the log too.
-    """
+    """Send everything printed inside the block, also by compiled libraries, to log_path."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     sys.stdout.flush()
     sys.stderr.flush()
@@ -299,10 +253,9 @@ def check_model(species, model, skipped, error, started):
 def is_evaluation_error(error, model):
     """Return True for the error of the bacpipe step after the embeddings.
 
-    bacpipe.play writes the embeddings, then runs an evaluation step that
-    reads species predictions. The classifier is off, so there are no
-    predictions and that step raises FileNotFoundError. The embeddings are
-    already on disk when it does, and check_model tests them.
+    After it writes the embeddings, bacpipe.play looks for the species
+    predictions. The classifier is off, so it raises FileNotFoundError.
+    check_model then tests the embeddings.
     """
     text = str(error)
     return (
@@ -335,10 +288,7 @@ def run_bacpipe_models(audio_dir, device, wanted=None, clear=False):
             set_bacpipe_device(model_device)
             import bacpipe
 
-            # The models read bacpipe.settings. bacpipe reads them once, at
-            # import, so main writes settings.yaml before that import. If the
-            # classifier is still on here, every call of a model that has one
-            # is skipped.
+            # If the classifier is still on, bacpipe skips every call.
             for key in BACPIPE_SETTINGS:
                 if getattr(bacpipe.settings, key, False):
                     error = f"bacpipe.settings.{key} is True. Run this stage again."
@@ -359,7 +309,6 @@ def run_bacpipe_models(audio_dir, device, wanted=None, clear=False):
                 except Exception as raised:
                     if not is_evaluation_error(raised, model):
                         error = f"bacpipe raised {type(raised).__name__}: {raised}"
-                    import traceback
                     traceback.print_exc()
                 finally:
                     logger.removeHandler(skipped)
@@ -370,13 +319,10 @@ def run_bacpipe_models(audio_dir, device, wanted=None, clear=False):
 
 
 def load_audio_16k(path, device):
-    """Load one audio file, convert it to mono, and resample it to 16 kHz.
+    """Load one call as mono at 16 kHz, padded with silence to at least 1 s.
 
-    The function pads a clip that is shorter than one second.
-
-    WavLMForXVector needs a minimum number of frames. Without the pad, it fails
-    on short trimmed calls. ECAPA-TDNN accepts short clips, and trailing silence
-    does not change its output.
+    WavLM fails on calls that are too short. The same input is given to
+    ECAPA-TDNN.
     """
     import torch
     import torchaudio
@@ -428,10 +374,9 @@ def build_speech_encoder(model, device):
 
 
 def run_speech_models(audio_dir, device, wanted=None, clear=False):
-    """Compute the embeddings of the 2 speech models.
+    """Compute the embeddings of the 2 speech models, in the bacpipe layout.
 
-    The output path matches the bacpipe layout, so stage 3 reads all 15 models
-    with the same code. Return False at the first model that fails.
+    Return False at the first model that fails.
     """
     species = audio_dir.name
     files = sorted(audio_dir.rglob("*.wav"))
@@ -441,10 +386,7 @@ def run_speech_models(audio_dir, device, wanted=None, clear=False):
         started = time.time()
         skipped = SkippedCalls()
         error = None
-        out_dir = (
-            ROOT / "bacpipe_results" / species / "embeddings"
-            / f"speech___{model}-{species}"
-        )
+        out_dir = ROOT / "bacpipe_results" / species / "embeddings" / f"speech___{model}-{species}"
 
         with output_to(log_path_for(species, model)):
             if clear:
@@ -460,8 +402,7 @@ def run_speech_models(audio_dir, device, wanted=None, clear=False):
                 try:
                     vector = np.asarray(encode(load_audio_16k(path, device))).reshape(-1)
                     destination = (
-                        out_dir / path.relative_to(audio_dir).parent
-                        / f"{path.stem}_{model}.npy"
+                        out_dir / path.relative_to(audio_dir).parent / f"{path.stem}_{model}.npy"
                     )
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     np.save(destination, vector)
@@ -475,29 +416,15 @@ def run_speech_models(audio_dir, device, wanted=None, clear=False):
             return False
     return True
 
+
 # =============================================================================
 # The checkpoint check, before extraction
 #
-# bacpipe decides whether to download a checkpoint by one test: does the
-# directory of that model exist and hold at least one file. A download that
-# stopped part of the way through leaves a short file, so the test passes and
-# bacpipe never downloads again. The model then fails on every run, with an
-# error that names the file format rather than the cause.
-#
-# That happened here. A download stopped when the disk quota ran out and left
-# 113,246,208 bytes of a 363,145,291 byte BEATs checkpoint, and the run of
-# 2026-07-31 13:23 died on it.
-#
-# NOTHING IS DELETED UNLESS IT IS ASKED FOR
-#     An earlier version deleted the directory of any model whose checkpoint
-#     would not open. That is the wrong default. A model directory holds
-#     hundreds of megabytes, and deleting it commits the user to downloading it
-#     again on a machine that may have no network, or the same full disk that
-#     truncated the file in the first place. A download that failed once fails
-#     again for the same reason.
-#
-#     So this reports, and stops the run. --repair-checkpoints deletes the
-#     broken copies, and the user decides when to use it.
+# bacpipe downloads a checkpoint only when the directory of the model is empty.
+# A download that stops part of the way leaves a short file, which bacpipe
+# then loads on every run. This check opens every checkpoint first and stops
+# the run if one does not open. --repair-checkpoints deletes the broken copies,
+# so that bacpipe downloads them again.
 # =============================================================================
 
 # The default in the bacpipe settings file, used when that file cannot be read.
@@ -514,13 +441,7 @@ def panel_models():
 
 
 def checkpoint_root():
-    """Return the directory bacpipe reads its checkpoints from.
-
-    bacpipe reads model_base_path from settings.yaml inside its own installed
-    package. This reads the same setting, so it checks the directory bacpipe
-    reads, whatever that value is. The resolved path is printed, because a check
-    of the wrong directory reports success and means nothing.
-    """
+    """Return the directory bacpipe reads its checkpoints from (model_base_path)."""
     try:
         import bacpipe
     except ImportError:
@@ -595,8 +516,7 @@ def check_one_checkpoint(root, model, checksums):
     if not directory.is_dir():
         return "absent", ["no directory. bacpipe downloads it when this stage runs."]
 
-    files = [p for p in sorted(directory.rglob("*"))
-             if p.is_file() and ".cache" not in p.parts]
+    files = [p for p in sorted(directory.rglob("*")) if p.is_file() and ".cache" not in p.parts]
     if not files:
         return "absent", ["the directory is empty."]
 
@@ -621,12 +541,9 @@ def check_one_checkpoint(root, model, checksums):
     if messages:
         return "broken", messages
 
-    # A file that will not open is fatal only when nothing here opens. Some
-    # upstream archives ship more than one model variant, plus leftovers:
-    # birdaves_especies extracts biox-large.pt, which bacpipe loads, and also
-    # bioxn-large.pt and a truncated .tar.xz, which it never reads. Condemning
-    # the model for those stopped a run whose weights were fine, and a fresh
-    # download reproduces it every time.
+    # A file that will not open stops the run only when no file of the model
+    # opens. Some downloads hold files that bacpipe never reads. For example,
+    # birdaves_especies also holds bioxn-large.pt and a .tar.xz archive.
     if opened == 0:
         if warnings:
             return "broken", warnings
@@ -648,12 +565,15 @@ def check_checkpoints(repair=False):
         return True
 
     checksums = recorded_checksums()
-    results = {model: check_one_checkpoint(root, model, checksums)
-               for model in panel_models()}
+    results = {model: check_one_checkpoint(root, model, checksums) for model in panel_models()}
 
     for model, (state, messages) in results.items():
-        label = {"ok": "ok       ", "absent": "absent   ",
-                 "broken": "BROKEN   ", "unchecked": "unchecked"}[state]
+        label = {
+            "ok": "ok       ",
+            "absent": "absent   ",
+            "broken": "BROKEN   ",
+            "unchecked": "unchecked",
+        }[state]
         print(f"  {label} {model:<20} {messages[0]}")
         for line in messages[1:]:
             print(f"           {' ' * 20} {line}")
@@ -677,14 +597,10 @@ def check_checkpoints(repair=False):
         print()
         print("  2. Copy a working checkpoint into the directory by hand.")
         print()
-        print("A download that failed once fails again for the same reason. On")
-        print("2026-07-31 the disk quota ran out part of the way through the BEATs")
-        print("checkpoint. Check the free space before you repair.")
+        print("Check the free disk space before you repair.")
         return False
 
     for model in broken:
-        # bacpipe decides whether to download by whether the directory exists
-        # and holds a file, so one file left behind stops the download.
         target = root / model
         print(f"  removing {target}")
         shutil.rmtree(target, ignore_errors=True)
@@ -698,13 +614,9 @@ def check_checkpoints(repair=False):
 # =============================================================================
 # The count check, after extraction
 #
-# bacpipe prints many tracebacks after it writes the embeddings. Those come from
-# a dashboard step this pipeline does not use, and the embeddings are already on
-# disk when they appear. A traceback therefore does not mean the extraction
-# failed, and a clean log does not mean it succeeded. One model can write zero
-# files while the log looks normal, which is what avesecho_passt does on CUDA.
-#
-# Count the files. Do not read the log.
+# bacpipe prints tracebacks from a step this pipeline does not use, after the
+# embeddings are written, and a model can write no file without an error.
+# So the check loads every file.
 # =============================================================================
 
 EXPECTED_MODEL_COUNT = 15
@@ -722,12 +634,7 @@ def found_stems(directory, model):
 
 
 def broken_stems(directory, model):
-    """Return the clip stems whose embedding file holds no usable values.
-
-    Each file is loaded. A file is broken when it does not load, holds no
-    values, or holds a value that is not finite. A write to a full disk leaves
-    a file with a header and no data, and bacpipe reports nothing.
-    """
+    """Return the clip stems whose file does not load, is empty, or holds a non-finite value."""
     suffix = f"_{model}.npy"
     broken = set()
     for path in directory.rglob(f"*{suffix}"):
@@ -766,7 +673,6 @@ def check_species_counts(species):
         broken = broken_stems(directory, model)
 
         if not found:
-            # This is the avesecho_passt on CUDA case.
             print(f"  {model:22} FAILED. The model wrote no file.")
             all_complete = False
         elif missing:
@@ -777,7 +683,9 @@ def check_species_counts(species):
                 print(f"  {'':22}   and {len(missing) - 3} more")
             all_complete = False
         elif broken:
-            print(f"  {model:22} BROKEN. {len(broken)}/{len(expected)} files hold no usable values.")
+            print(
+                f"  {model:22} BROKEN. {len(broken)}/{len(expected)} files hold no usable values."
+            )
             for stem in sorted(broken)[:3]:
                 print(f"  {'':22}   broken: {stem}")
             all_complete = False
@@ -794,7 +702,7 @@ def check_species_counts(species):
 def verify_counts(species_list):
     """Count the output of every model. Return True when every one is complete."""
     print("\nCounting the extracted embeddings.")
-    print("A traceback above does not mean the extraction failed. This loads every file.")
+    print("A traceback above does not mean that the extraction failed.")
     results = [check_species_counts(species) for species in species_list]
 
     print()
@@ -810,6 +718,7 @@ def verify_counts(species_list):
 # Entry point
 # =============================================================================
 
+
 def main():
     parser = argparse.ArgumentParser(description="Compute the embeddings of all 15 models.")
     parser.add_argument("--species", required=True, choices=CONFIG["species"])
@@ -821,21 +730,12 @@ def main():
     parser.add_argument(
         "--clear",
         action="store_true",
-        help=(
-            "Delete the existing output of every model this run computes, "
-            "before it computes it. run_all.sh passes this on the full path. "
-            "bacpipe tries to continue a partly filled directory, and that "
-            "path is unreliable."
-        ),
+        help="Delete the earlier output of every model before it is computed.",
     )
     parser.add_argument(
         "--models",
         default="",
-        help=(
-            "A comma separated list of model names. Only these models run. "
-            "Use this to recompute one model without touching the others. "
-            "The default is every model."
-        ),
+        help="Run only these models, separated by commas. The default is every model.",
     )
     parser.add_argument(
         "--repair-checkpoints",
@@ -848,22 +748,16 @@ def main():
     if not device:
         try:
             import torch
+
             device = "cuda" if torch.cuda.is_available() else "cpu"
         except ImportError:
             device = "cpu"
 
-    # Hide the GPU from TensorFlow before anything uses TensorFlow. The
-    # checkpoint check below can be the first use.
+    # The checkpoint check can be the first use of TensorFlow and of bacpipe.
     with output_to(log_path_for(args.species, "setup")):
         hide_gpu_from_tensorflow()
 
-    # Write the settings before anything imports bacpipe. The checkpoint check
-    # below is the first import.
     set_bacpipe_device(device)
-
-    # Check the checkpoints before anything is extracted. A model whose
-    # checkpoint will not open writes no embedding, and bacpipe reports that as
-    # a traceback that looks like every other traceback it prints.
     if not check_checkpoints(repair=args.repair_checkpoints):
         return 1
 
@@ -886,8 +780,7 @@ def main():
     if wanted:
         print(f"Models:  {', '.join(wanted)}", flush=True)
 
-    # A model asked for by name is always recomputed from nothing. Otherwise
-    # --clear decides.
+    # A model asked for by name always starts from an empty directory.
     clear = args.clear or wanted is not None
 
     if not run_bacpipe_models(audio_dir, device, wanted, clear):
@@ -895,12 +788,6 @@ def main():
     if not run_speech_models(audio_dir, device, wanted, clear):
         return 1
 
-    # The embeddings carry the environment that produced them. Stage 3 and later
-    # read this and stop if the feature sets disagree, which is the fault that
-    # went unnoticed on 2026-08-01.
-    common.write_provenance(ROOT / f"bacpipe_results/{args.species}/embeddings")
-
-    # Count the files. See the comment above check_species_counts.
     if not verify_counts([args.species]):
         return 1
 

@@ -1,229 +1,74 @@
 # =============================================================================
 # config.yaml
 #
-# PURPOSE
-#   Hold every analysis choice in one file. No script contains a hard-coded
-#   threshold. To change the analysis, edit this file and rerun ./run_all.sh
-#
-# RULE
-#   If a number affects a result, it belongs here. Do not put a number in a
-#   script.
+# Every analysis setting of the pipeline. To change the analysis, edit this
+# file and run ./run_all.sh again.
 # =============================================================================
 
-# -----------------------------------------------------------------------------
-# Reproducibility
-# -----------------------------------------------------------------------------
-seed: 42                  # Used by every random operation in the pipeline.
+# The seed of every random step.
+seed: 42
 
-# -----------------------------------------------------------------------------
-# The dataset
-#
-# Where the audio is. The pipeline resolves the dataset in this order and uses
-# the first directory that holds the audio:
-#
-#   1. The --data argument of run_all.sh.
-#   2. The PARROT_DATA variable.
-#   3. This entry.
-#
-# If none of them holds the audio, the run stops and prints every path it tried.
-# There is no default, because a default that resolves to a directory holding no
-# audio reports every file missing instead of naming the real cause.
-#
-# A relative path is read from the repository directory, so this value works
-# whatever directory a stage is started from.
-#
-# A directory is the dataset when it holds both aa/all_calls/single/ and
-# ag/audio/single/. The path may name the package root or the data directory
-# inside it. Both work.
-#
-# CAUTION
-#   The value below is the authors' own folder layout, where the data package
-#   sits beside a clone of this repository. On any other machine it points at
-#   nothing. That is safe, because the run then stops and prints every path it
-#   tried rather than reading a wrong directory, but it is not a value to copy.
-#   Give --data, or set this to where you unpacked the dataset.
-# -----------------------------------------------------------------------------
+# The dataset root: the directory that holds aa/all_calls/single/ and
+# ag/audio/single/. The --data argument of run_all.sh and the PARROT_DATA
+# variable come first. A relative path is read from the repository root.
 dataset_path: ../data_publication/parrot-individual-id-data
-
-# Where the dataset is published. When this is set, the message that reports a
-# missing dataset names it, so a reader is told where to get the data rather
-# than only which paths failed. Set it once the deposit has a DOI.
 dataset_doi:
 
-# -----------------------------------------------------------------------------
-# The species
-#
-# aa = Ara ambiguus (great green macaw). 8 birds. One call type.
-# ag = Ara glaucogularis (blue-throated macaw). 16 birds. 8 call types.
-# -----------------------------------------------------------------------------
+# aa = Ara ambiguus. ag = Ara glaucogularis.
 species: [aa, ag]
 
-# -----------------------------------------------------------------------------
-# The subsets
-#
-# A subset is a group of birds that is scored together.
-#
-# ag needs two subsets, because the birds are not all housed together. Birds in
-# separate rooms can be told apart by the room instead of the voice. The 'lab'
-# subset holds only the birds that share one room, so the room cannot stand in
-# for the identity. Report 'lab' as the primary ag result. Report 'all' as an
-# optimistic upper bound.
-# -----------------------------------------------------------------------------
+# The groups of birds that are scored together. A rule is one column of the
+# master table and one value. ag 'lab' holds the 12 birds recorded at one
+# location, and is the main ag subset. ag 'all' adds the four birds recorded
+# at other locations.
 subsets:
   aa:
-    all: null                              # No filter. All 8 birds.
+    all: null
   ag:
-    all: null                              # No filter. All 16 birds.
-    lab: {environment_class: lab}          # The 12 birds that share one room.
+    all: null
+    lab: {environment_class: lab}
 
-# -----------------------------------------------------------------------------
-# The call set
-#
-# The analysis uses single calls only, for both species. One clip holds one
-# call. This is the matched unit across the two species.
-#
-# WHY THE MATCHED UNIT MATTERS
-#   The aa collection also holds 255 repeated call bouts. A bout holds several
-#   calls, so it gives the model more acoustic material. Adding the bouts raises
-#   aa accuracy by 0.03 to 0.07 (perch_bird 0.610 to 0.678, birdnet 0.619 to
-#   0.647).
-#
-#   ag has no bouts. If aa used bouts and ag did not, part of the reported
-#   difference between the two species would come from the acoustic unit rather
-#   than from the biology. The headline result of the paper is that aa is easier
-#   than ag, so that difference must not be manufactured by the call set.
-#
-#   The bouts are published as a supplementary set and analysed separately. See
-#   supplementary_call_sets below.
-# -----------------------------------------------------------------------------
-call_set: single
-
-# The supplementary analysis. This runs only when the supplementary audio is
-# present. It answers one question: does more acoustic material for each
-# detection improve identification? It never enters the cross-species
-# comparison.
-supplementary_call_sets:
-  aa_repeated_bouts:
-    species: aa
-    kind: repeated
-    purpose: >
-      Sensitivity check on the amount of acoustic material for each detection.
-      Reported in the supplement only. Excluded from every main result and from
-      every cross-species comparison.
-
-# -----------------------------------------------------------------------------
-# The train and test split
-#
-# The split groups on recording_id. Calls from one recording never appear in
-# both the train set and the test set.
-#
-# This is the most important choice in the analysis. Recordings carry an
-# acoustic signature. Within one bird, a model identifies the recording at 2.7
-# to 3.7 times chance. If one recording appears on both sides of the split, the
-# model uses that signature instead of the voice.
-#
-# The pipeline reports the random split as well. That result is too high. The
-# difference between the two splits is the leakage delta.
-# -----------------------------------------------------------------------------
+# Cross-validation. The main split groups the calls by recording_id.
 split:
   n_folds: 5
-  group_by: recording_id
-  report_random_baseline: true
 
-# -----------------------------------------------------------------------------
-# The clip selection
-#
-# Every clip in the dataset is analysed. The pipeline holds no exclusion list.
-#
-# Two segmentation errors were handled at source, in the published dataset
-# itself:
-#   acorn_upstaris_240517_0777  (aa)  111 s, one continuous recording.
-#   john_241004_doublese_01     (ag)  19.1 s, 21x the median doublese call and
-#                                     13x the next longest ag clip.
-#
-# Handling bad data at source, rather than behind a filter, makes the published
-# dataset exactly what was analysed. See the dataset README for the record.
-# -----------------------------------------------------------------------------
-
-# -----------------------------------------------------------------------------
-# The model panel
-#
-# One entry for each representation. This block is the source for the model
-# description table in the manuscript.
-#
-# family        Groups the panel for reporting. Six families:
-#                 bird_supervised   Trained to classify bird species.
-#                 animal_ssl        Self-supervised on animal or general audio,
-#                                   HuBERT architecture.
-#                 audio_ssl         Self-supervised on general audio.
-#                 audio_text        Contrastive audio-text.
-#                 speech_speaker    Human-speech speaker verification.
-#                 handcrafted       The MFCC baseline.
-# verify        true where the training corpus needs confirming from the primary
-#               source before the manuscript states it.
-# -----------------------------------------------------------------------------
+# The feature types. Stage 1 extracts the first 15, and stage 2 the MFCC sets.
 models:
-  birdnet:            {family: bird_supervised, cite: "Kahl et al. 2021", verify: false}
-  perch_bird:         {family: bird_supervised, cite: "Google Perch 2023", verify: true}
-  perch_v2:           {family: bird_supervised, cite: "Google Perch v2",   verify: true}
-  surfperch:          {family: bird_supervised, cite: "Williams et al. 2024", verify: true}
-  convnext_birdset:   {family: bird_supervised, cite: "Rauch et al. 2024 (BirdSet)", verify: true}
-  audioprotopnet:     {family: bird_supervised, cite: "BirdSet AudioProtoPNet", verify: true}
-  avesecho_passt:     {family: bird_supervised, cite: "AvesEcho PaSST", verify: true}
-  birdmae:            {family: bird_supervised, cite: "Bird-MAE", verify: true}
-  birdaves_especies:  {family: animal_ssl, cite: "Hagiwara 2023; BirdAVES 2024", verify: false}
-  aves_especies:      {family: animal_ssl, cite: "Hagiwara 2023 (AVES)", verify: false}
-  beats:              {family: audio_ssl, cite: "Chen et al. 2023 (BEATs)", verify: true}
-  audiomae:           {family: audio_ssl, cite: "Huang et al. 2022 (AudioMAE)", verify: true}
-  biolingual:         {family: audio_text, cite: "Robinson et al. 2024 (BioLingual)", verify: true}
-  ecapa_tdnn:         {family: speech_speaker, cite: "Desplanques et al. 2020", verify: false}
-  wavlm_base_plus_sv: {family: speech_speaker, cite: "Chen et al. 2022 (WavLM)", verify: false}
-  mfcc_lakdari:       {family: handcrafted, cite: "Lakdari et al. 2024", verify: false}
-  mfcc_full:          {family: handcrafted, cite: "this study", verify: false}
-  mfcc_cmvn:          {family: handcrafted, cite: "this study", verify: false}
+  - birdnet
+  - perch_bird
+  - perch_v2
+  - surfperch
+  - convnext_birdset
+  - audioprotopnet
+  - avesecho_passt
+  - birdmae
+  - birdaves_especies
+  - aves_especies
+  - beats
+  - audiomae
+  - biolingual
+  - ecapa_tdnn
+  - wavlm_base_plus_sv
+  - mfcc_lakdari
+  - mfcc_full
+  - mfcc_cmvn
 
-# NOTE ON wavlm_base_plus_sv: this is the SPEAKER-VERIFICATION fine-tuned
-# variant, read at its final fixed-length output. Cauzinille et al. (2024) used
-# plain WavLM Large at the SECOND transformer layer and found it strong for
-# gibbon individual ID. Those are different configurations of the same family.
+# avesecho_passt does not move its input audio to the GPU, so it runs on CPU.
+cpu_only_models:
+  - avesecho_passt
 
-# -----------------------------------------------------------------------------
-# The MFCC baseline
-#
-# The settings follow Lakdari et al. (2024), with three changes for this data.
-#
-# 1. The band is 500 to 8000 Hz, not their 400 to 1600 Hz. The band comes from
-#    our own audio. Call energy sits between 1.3 and 5 kHz in both species
-#    (5th to 95th percentile).
-# 2. The sample rate is 16 kHz. The Nyquist frequency is then 8 kHz, which
-#    matches the top of the band.
-# 3. Their gibbon calls last 9 to 27 seconds. Ours last 0.39 +/- 0.11 s (aa)
-#    and 0.58 +/- 0.20 s (ag), measured over every analysed clip. One call
-#    gives 15 to 140 frames, so the standard deviation of each coefficient is
-#    noisier than in their study.
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
-# Checkpoint checksums
-#
-# bacpipe downloads the weights of every model it needs. It decides whether to
-# download by whether the directory of that model exists and holds a file, so a
-# download that stops part of the way through leaves a short file and bacpipe
-# never downloads again.
-#
-# src/01a_fetch_checkpoints.py opens every checkpoint before stage 1 and
-# deletes any that will not load, so bacpipe fetches it again. Where a sha256
-# is recorded below, the file must also match it.
-#
-# To record a checksum, take the sha256 the Hugging Face API reports for the
-# file, at
-# https://huggingface.co/api/datasets/vskode/bacpipe_models/tree/main/<model>?expand=true
-# -----------------------------------------------------------------------------
+# The sha256 of a checkpoint, where it is recorded. Stage 1 deletes a
+# checkpoint that does not match, so that bacpipe downloads it again. The
+# value comes from the Hugging Face API for the file.
 checkpoints:
   beats:
     sha256:
       beats/BEATs_iter3_plus_AS2M_finetuned_on_AS2M_cpt1.pt:
         7f9362028ac6e5c049e8dc314d87e90e4f82a15a8e472deb56af55d7f9b34d6a
 
+# The MFCC sets, adapted from Lakdari et al. (2024). The band covers the
+# energy of the calls. mfcc_cmvn normalises each recording, and so removes the
+# individual as well as the recording in this data.
 mfcc:
   sample_rate: 16000
   window_seconds: 0.025
@@ -232,133 +77,21 @@ mfcc:
   fmax_hz: 8000
   n_mels: 40
   variants:
-    mfcc_lakdari:                # The formula of Lakdari et al. (2024).
-      n_mfcc: 12
-      deltas: false
-      cmvn: false
-    mfcc_full:                   # A modern version with more coefficients.
-      n_mfcc: 20
-      deltas: true
-      cmvn: false
-    mfcc_cmvn:                   # A control. See the caution below.
-      n_mfcc: 20
-      deltas: true
-      cmvn: true
+    mfcc_lakdari: {n_mfcc: 12, deltas: false, cmvn: false}
+    mfcc_full:    {n_mfcc: 20, deltas: true,  cmvn: false}
+    mfcc_cmvn:    {n_mfcc: 20, deltas: true,  cmvn: true}
 
-# CAUTION: Do not report mfcc_cmvn as a test of channel effects.
-# CMVN removes the mean and variance of each recording. In this data, one
-# recording holds one bird in most cases, so CMVN removes the bird as well as
-# the channel. The variant shows only that the MFCC identity signal sits in the
-# static spectral statistics of a recording. It cannot separate the voice from
-# the channel. Use src/05_diagnostics.py for that comparison instead.
-
-# -----------------------------------------------------------------------------
-# The metric-learning head
-#
-# The head is deliberately small. A deep network learns the training calls
-# instead of the general pattern when the training set is this small.
-# The losses are supervised contrastive (Khosla et al. 2020) and prototypical
-# (Snell et al. 2017).
-# -----------------------------------------------------------------------------
+# The projection heads (stage 4) and the open-set test.
 metric_learning:
+  losses: [proto, supcon]
   projection_dim: 128
-  pca_dim: null                  # Set an integer to reduce the input first.
   temperature: 0.1
   learning_rate: 0.01
   weight_decay: 0.001
   max_epochs: 200
-  patience: 20                   # Stop when the score on a held-out slice
-                                 # stops improving after this many epochs.
-  losses: [proto, supcon]
-  holdout_birds: 3               # Birds held out for each novel-individual repeat.
+  patience: 20                 # Epochs without improvement before training stops.
+  stop_fraction: 0.15          # Share of each bird's training calls that decides when to stop.
+  proto_support_fraction: 0.5  # Share of each bird's calls that builds its prototype in the loss.
+  holdout_birds: 3             # Birds absent from training in each open-set repetition.
   holdout_repeats: 12
-  knn_k: 5
-  few_shot_shots: [1, 5]
-  oscr_thresholds: 200           # Steps in the open-set threshold sweep.
-
-# -----------------------------------------------------------------------------
-# The open-set classification rate
-#
-# OSCR is the area under the curve of the correct classification rate against
-# the false positive rate, swept over the acceptance threshold. It scores
-# rejection and identification together, so a model earns a high value only when
-# it names the enrolled birds AND refuses the birds it has never seen. AUROC on
-# its own rewards the refusal alone.
-#
-# Huang et al. (2024) report OSCR, so this makes eval B readable against theirs.
-#
-# CAUTION
-#   Their novelty score is the highest softmax probability of a classifier.
-#   Ours is the highest cosine similarity to a known bird template, the same
-#   score that produces open_set_auroc. The metric is the same. The score behind
-#   it is not. State that difference in the methods.
-#
-# oscr_thresholds sets how many equally spaced acceptance thresholds the sweep
-# uses across the observed score range. The area is taken by the trapezium rule.
-# -----------------------------------------------------------------------------
-
-# -----------------------------------------------------------------------------
-# The controls
-#
-# label_shuffle
-#   Permutes the bird labels and runs the probe again. The link between a call
-#   and its bird is broken and nothing else changes, so the expected result is
-#   the chance level. A value above chance means the scoring code, not the
-#   audio, produces the signal. Read `shuffle_balanced_byrec` against
-#   `chance_inverse_n_birds`.
-#
-# call_type_classification
-#   Classifies the call type instead of the bird, with the same models and the
-#   same recording-grouped split. It is a different task, reported as context
-#   for how much acoustic structure a representation holds. ag has eight call
-#   types. aa has one, so the columns hold no value for aa.
-# -----------------------------------------------------------------------------
-controls:
-  label_shuffle: true
-  call_type_classification: true
-
-# -----------------------------------------------------------------------------
-# Clustering
-#
-# The pipeline runs three algorithms. KMeans receives the true number of birds.
-# Affinity propagation and HDBSCAN infer the number of clusters, so they match
-# the open-set case.
-# -----------------------------------------------------------------------------
-clustering:
-  algorithm: kmeans
-  metrics: [ari, ami, nmi]
-  score_against_recording: true
-
-# KMeans runs with the true number of birds. src/03_classify.py writes
-# cluster_ari, cluster_ami and cluster_nmi against the bird, and
-# cluster_ari_recording against the recording.
-#
-# cluster_ari_recording is the control. A model that groups calls by recording
-# rather than by bird scores highly on it, which is the failure this study
-# measures.
-#
-# CAUTION: Do not report NMI on its own. NMI rises as the number of clusters
-# rises, so it rewards a method that splits the data more finely. Report it
-# next to AMI and ARI.
-
-# -----------------------------------------------------------------------------
-# Baselines
-#
-# ag is not balanced. The number of calls for each bird runs from 42 to 108.
-# Report the majority-class rate next to 1/n_birds. If you report 1/n_birds
-# alone, the result looks better than it is.
-#
-# aa is balanced at 60 calls for each bird, so 1/n_birds is correct there.
-# -----------------------------------------------------------------------------
-baselines:
-  report_inverse_n_birds: true
-  report_majority_class: true
-
-# -----------------------------------------------------------------------------
-# Models that must run on CPU
-#
-# avesecho_passt moves the model to the device but not the input audio. On
-# CUDA, every file fails and the model writes zero embeddings.
-# -----------------------------------------------------------------------------
-cpu_only_models:
-  - avesecho_passt
+  known_test_fraction: 0.2     # Share of each known bird's recordings held back for testing.
