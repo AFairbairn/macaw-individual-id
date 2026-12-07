@@ -291,10 +291,16 @@ def run_bacpipe_models(audio_dir, device, wanted=None, clear=False):
             set_bacpipe_device(model_device)
             import bacpipe
 
-            # If the classifier is still on, bacpipe skips every call.
-            for key in BACPIPE_SETTINGS:
-                if getattr(bacpipe.settings, key, False):
-                    error = f"bacpipe.settings.{key} is True. Run this stage again."
+            # Every setting must have the value this pipeline wrote. If the
+            # classifier is still on, bacpipe skips every call.
+            for key, value in BACPIPE_SETTINGS.items():
+                wanted = value.strip("'")
+                found = str(getattr(bacpipe.settings, key, wanted))
+                if found != wanted:
+                    error = (
+                        f"bacpipe.settings.{key} is {found}, not {wanted}. "
+                        "Run this stage again."
+                    )
 
             bacpipe.config.audio_dir = str(audio_dir)
             bacpipe.config.models = [model]
