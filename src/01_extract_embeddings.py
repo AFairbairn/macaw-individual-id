@@ -104,9 +104,12 @@ def audio_dir_for(species):
 # bacpipe package, before bacpipe is first imported. The species classifier
 # fails on a call shorter than one model window, and bacpipe then skips the
 # call. The pipeline uses only the embeddings, so the classifier is off.
+# bacpipe fills each model window with silence after the call ('constant'
+# pads with zeros), as the speech models and the MFCC do.
 BACPIPE_SETTINGS = {
     "run_pretrained_classifier": "False",
     "save_raven_tables": "False",
+    "padding": "'constant'",
 }
 
 
