@@ -107,6 +107,9 @@ same data give the same manifest, so a difference in one line shows which file c
   open. `--repair-checkpoints` deletes the broken copies, so that bacpipe downloads them again.
 - The species classifier of bacpipe fails on calls shorter than one model window. Stage 1
   turns it off, because the pipeline uses only the embeddings.
+- bacpipe fills a model window that the audio does not fill by repeating the audio
+  (`padding: 'wrap'`). Each call is shorter than most model windows, so stage 1 sets
+  `padding: 'constant'`, which fills the window with silence, as for the two speech models.
 - `avesecho_passt` does not move its input to the GPU, so it runs on CPU
   (`cpu_only_models` in `config.yaml`). The TensorFlow models also run on CPU, because torch
   installs a cuDNN that TensorFlow cannot use.
