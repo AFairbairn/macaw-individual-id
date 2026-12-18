@@ -3,8 +3,9 @@
 05_diagnostics.py
 
 PURPOSE
-    Run two diagnostics with the linear probe, for BirdNET, Perch, Bird-MAE and
-    the two main MFCC sets.
+    Run three diagnostics. The first two use the linear probe, for BirdNET,
+    Perch, Bird-MAE and the two main MFCC sets. The third uses the predictions
+    of stage 4, for every feature type.
 
     Source recording: within each bird, classify each call by the recording it
     came from. Every call in the test comes from one bird, so identity cannot
@@ -15,6 +16,11 @@ PURPOSE
     a set number per bird, to see whether more calls per bird would raise the
     accuracy.
 
+    Identity within a call type: compare the accuracy within each frequent call
+    type of A. glaucogularis with the accuracy after the birds are shuffled
+    among the recordings of that type. A classifier that recognises only the
+    call type scores the same before and after the shuffle.
+
 USAGE
     python src/05_diagnostics.py
 
@@ -23,12 +29,15 @@ INPUT
     data/<species>/metadata/<species>_master.csv
     bacpipe_results/<species>/embeddings/
     mfcc_results/<species>/embeddings/
+    results/ag/lab/metric_learning/predictions.csv
 
 OUTPUT
     results/diagnostics/domain_shift.csv     Source recording. One row for each
                                              bird and feature type.
     results/diagnostics/learning_curve.csv   One row for each subset, feature
                                              type and number of training calls.
+    results/diagnostics/within_call_type.csv One row for each feature type and
+                                             call type.
 """
 
 import numpy as np
@@ -49,6 +58,11 @@ MIN_CALLS_PER_RECORDING = 3
 
 LEARNING_CURVE_SIZES = [5, 10, 15, 20, 30, 40]
 LEARNING_CURVE_DRAWS = 10
+
+# The five most frequent call types of the A. glaucogularis birds recorded at
+# one location.
+FREQUENT_CALL_TYPES = ["ah", "short", "vibrato", "doubleco", "raspy"]
+N_PERMUTATIONS = 2000
 
 
 def source_recording(frame, species, model):
@@ -148,6 +162,59 @@ def learning_curve(frame, species, model, subset):
     return rows
 
 
+def mean_per_bird(correct, codes, n_birds):
+    """Return the proportion of correct calls of each bird, averaged over birds."""
+    return np.mean(np.bincount(codes, correct, n_birds) / np.bincount(codes, minlength=n_birds))
+
+
+def within_call_type(calls, generator):
+    """Test identity within the calls of one call type. Return one row.
+
+    The unit of the shuffle is the recording: all calls of one bird in one
+    recording get the same shuffled bird. The p value is the proportion of
+    shuffles that score at least as high as the true birds, with the true
+    order counted as one of them.
+    """
+    birds, codes = np.unique(calls["bird"], return_inverse=True)
+    units, unit_of_call = np.unique(calls["bird"] + "|" + calls["session"], return_inverse=True)
+    bird_of_unit = np.empty(len(units), int)
+    bird_of_unit[unit_of_call] = codes
+    predicted = calls["pred"].to_numpy()
+
+    observed = mean_per_bird(birds[codes] == predicted, codes, len(birds))
+    shuffled = np.empty(N_PERMUTATIONS)
+    for i in range(N_PERMUTATIONS):
+        new_codes = generator.permutation(bird_of_unit)[unit_of_call]
+        shuffled[i] = mean_per_bird(birds[new_codes] == predicted, new_codes, len(birds))
+    return {
+        "n_birds": len(birds),
+        "n_recordings": calls["session"].nunique(),
+        "n_calls": len(calls),
+        "balanced_accuracy": observed,
+        "shuffled_mean": shuffled.mean(),
+        "p_value": (1 + np.sum(shuffled >= observed - 1e-12)) / (1 + N_PERMUTATIONS),
+    }
+
+
+def call_type_rows():
+    """Return the within-call-type test for every feature type, frozen embeddings."""
+    path = common.ROOT / "results/ag/lab/metric_learning/predictions.csv"
+    if not path.exists():
+        raise SystemExit(f"{path} not found. Run stage 4.")
+    calls = pd.read_csv(path, dtype=str)
+    calls = calls[calls["method"] == "frozen"]
+    types = common.read_master("ag").set_index("original_stem")["call_type"]
+    calls = calls.assign(call_type=calls["clip_id"].map(types))
+
+    rows = []
+    for model, by_model in calls.groupby("model"):
+        for call_type in FREQUENT_CALL_TYPES:
+            generator = np.random.default_rng(SEED)
+            result = within_call_type(by_model[by_model["call_type"] == call_type], generator)
+            rows.append({"model": model, "call_type": call_type, **result})
+    return rows
+
+
 def main():
     source_rows, curve_rows = [], []
     for species in common.CONFIG["species"]:
@@ -166,9 +233,12 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(source_rows).to_csv(out_dir / "domain_shift.csv", index=False)
     pd.DataFrame(curve_rows).to_csv(out_dir / "learning_curve.csv", index=False)
+    type_rows = call_type_rows()
+    pd.DataFrame(type_rows).to_csv(out_dir / "within_call_type.csv", index=False)
     print(
-        f"Wrote domain_shift.csv ({len(source_rows)} rows) and "
-        f"learning_curve.csv ({len(curve_rows)} rows) to {out_dir}"
+        f"Wrote domain_shift.csv ({len(source_rows)} rows), "
+        f"learning_curve.csv ({len(curve_rows)} rows) and "
+        f"within_call_type.csv ({len(type_rows)} rows) to {out_dir}"
     )
 
 

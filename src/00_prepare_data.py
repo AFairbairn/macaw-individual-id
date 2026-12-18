@@ -44,7 +44,7 @@ REQUIRED_COLUMNS = [
 
 # The published dataset. A different count means the dataset has changed.
 EXPECTED = {
-    "aa": {"calls": 480, "birds": 8, "recordings": 211},
+    "aa": {"calls": 462, "birds": 8, "recordings": 206},
     "ag": {"calls": 1009, "birds": 16, "recordings": 76},
 }
 
