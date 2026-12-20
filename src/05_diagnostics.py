@@ -3,9 +3,10 @@
 05_diagnostics.py
 
 PURPOSE
-    Run three diagnostics. The first two use the linear probe, for BirdNET,
+    Run four diagnostics. The first two use the linear probe, for BirdNET,
     Perch, Bird-MAE and the two main MFCC sets. The third uses the predictions
-    of stage 4, for every feature type.
+    of stage 4 and the fourth the predictions of stage 3, for every feature
+    type.
 
     Source recording: within each bird, classify each call by the recording it
     came from. Every call in the test comes from one bird, so identity cannot
@@ -21,6 +22,10 @@ PURPOSE
     among the recordings of that type. A classifier that recognises only the
     call type scores the same before and after the shuffle.
 
+    Confidence intervals: a bootstrap over recordings gives a 95% interval for
+    the balanced accuracy of the linear probe, and for its difference from the
+    MFCC (20 + deltas) baseline.
+
 USAGE
     python src/05_diagnostics.py
 
@@ -30,6 +35,8 @@ INPUT
     bacpipe_results/<species>/embeddings/
     mfcc_results/<species>/embeddings/
     results/ag/lab/metric_learning/predictions.csv
+    results/<species>/preds.csv
+    results/<species>/rows.csv
 
 OUTPUT
     results/diagnostics/domain_shift.csv     Source recording. One row for each
@@ -38,7 +45,12 @@ OUTPUT
                                              type and number of training calls.
     results/diagnostics/within_call_type.csv One row for each feature type and
                                              call type.
+    results/diagnostics/confidence_intervals.csv
+                                             One row for each subset and
+                                             feature type.
 """
+
+import collections
 
 import numpy as np
 import pandas as pd
@@ -63,6 +75,9 @@ LEARNING_CURVE_DRAWS = 10
 # one location.
 FREQUENT_CALL_TYPES = ["ah", "short", "vibrato", "doubleco", "raspy"]
 N_PERMUTATIONS = 2000
+
+BASELINE = "mfcc_full"
+N_BOOTSTRAP = 10000
 
 
 def source_recording(frame, species, model):
@@ -215,8 +230,81 @@ def call_type_rows():
     return rows
 
 
+def counts_per_recording(predictions, recording_of):
+    """Return the correct calls of every model and the number of calls, per recording.
+
+    The unit is the calls of one bird in one recording. A call with more than
+    one window gets the majority vote over its windows, as in stage 3.
+    """
+    votes = predictions.groupby(["model", "clip_id", "true"], sort=False)["pred"].agg(
+        lambda windows: collections.Counter(windows).most_common(1)[0][0]
+    )
+    calls = votes.reset_index()
+    calls["correct"] = (calls["true"] == calls["pred"]).astype(float)
+    calls["recording"] = calls["clip_id"].map(recording_of)
+    if calls["recording"].isna().any():
+        raise SystemExit("preds.csv names a call that is not in the master table. Rerun stage 3.")
+    table = calls.pivot_table(
+        index=["true", "recording"], columns="model", values="correct", aggfunc=["sum", "count"]
+    )
+    if table["count"].nunique(axis=1).ne(1).any():
+        raise SystemExit("The feature types were not scored on the same calls. Rerun stage 3.")
+    return table["sum"], table["count"].iloc[:, 0]
+
+
+def confidence_interval_rows(species, subset):
+    """Bootstrap the linear probe over recordings. Return one row per feature type.
+
+    For each bird, its recordings are drawn with replacement, and all feature
+    types are scored on the same draw, so their differences are paired. The
+    predictions stay as they are: the interval describes which recordings were
+    tested, and the probe is not trained again.
+    """
+    folder = common.ROOT / "results" / species
+    predictions = pd.read_csv(folder / "preds.csv", dtype=str)
+    predictions = predictions[predictions["subset"] == subset]
+    recording_of = common.read_master(species).set_index("original_stem")["recording_id"]
+    correct, calls = counts_per_recording(predictions, recording_of)
+
+    generator = np.random.default_rng(SEED)
+    birds = correct.index.get_level_values("true").to_numpy()
+    observed = np.zeros(correct.shape[1])
+    draws = np.zeros((N_BOOTSTRAP, correct.shape[1]))
+    names = np.unique(birds)
+    for bird in names:
+        right, total = correct.to_numpy()[birds == bird], calls.to_numpy()[birds == bird]
+        observed += right.sum(axis=0) / total.sum() / len(names)
+        weights = generator.multinomial(
+            len(total), np.full(len(total), 1 / len(total)), N_BOOTSTRAP
+        )
+        draws += (weights @ right) / (weights @ total)[:, None] / len(names)
+
+    # The same accuracy as in stage 3, reached from the saved predictions.
+    scored = pd.read_csv(folder / "rows.csv").query("subset == @subset").set_index("model")
+    if not np.allclose(observed, scored.loc[correct.columns, "balanced_accuracy_byrec"]):
+        raise SystemExit(f"{species}/{subset}: preds.csv and rows.csv do not agree.")
+
+    base = list(correct.columns).index(BASELINE)
+    low, high = np.percentile(draws, [2.5, 97.5], axis=0)
+    diff_low, diff_high = np.percentile(draws - draws[:, [base]], [2.5, 97.5], axis=0)
+    return [
+        {
+            "species": species,
+            "subset": subset,
+            "model": model,
+            "balanced_accuracy": observed[i],
+            "ci_low": low[i],
+            "ci_high": high[i],
+            "minus_mfcc": observed[i] - observed[base],
+            "minus_mfcc_low": diff_low[i],
+            "minus_mfcc_high": diff_high[i],
+        }
+        for i, model in enumerate(correct.columns)
+    ]
+
+
 def main():
-    source_rows, curve_rows = [], []
+    source_rows, curve_rows, interval_rows = [], [], []
     for species in common.CONFIG["species"]:
         for model in MODELS:
             frame = common.load_clips(species, model)
@@ -228,6 +316,8 @@ def main():
             for subset in common.CONFIG["subsets"][species]:
                 calls = frame[common.subset_mask(frame, species, subset)]
                 curve_rows += learning_curve(calls, species, model, subset)
+        for subset in common.CONFIG["subsets"][species]:
+            interval_rows += confidence_interval_rows(species, subset)
 
     out_dir = common.ROOT / "results" / "diagnostics"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -235,10 +325,12 @@ def main():
     pd.DataFrame(curve_rows).to_csv(out_dir / "learning_curve.csv", index=False)
     type_rows = call_type_rows()
     pd.DataFrame(type_rows).to_csv(out_dir / "within_call_type.csv", index=False)
+    pd.DataFrame(interval_rows).to_csv(out_dir / "confidence_intervals.csv", index=False)
     print(
         f"Wrote domain_shift.csv ({len(source_rows)} rows), "
-        f"learning_curve.csv ({len(curve_rows)} rows) and "
-        f"within_call_type.csv ({len(type_rows)} rows) to {out_dir}"
+        f"learning_curve.csv ({len(curve_rows)} rows), "
+        f"within_call_type.csv ({len(type_rows)} rows) and "
+        f"confidence_intervals.csv ({len(interval_rows)} rows) to {out_dir}"
     )
 
 

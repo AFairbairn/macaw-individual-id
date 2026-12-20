@@ -39,7 +39,8 @@
 #   4   Nearest-centroid classifier, projection heads,       analysis
 #       open set.
 #   5   Source recording, learning curve, identity within    analysis
-#       call types, effect of calls per recording.
+#       call types, confidence intervals, effect of calls
+#       per recording.
 #   6   Determinism check, manifest, archives.               analysis
 #
 #   Stage 1 runs in its own environment (.venv-extraction), because bacpipe
